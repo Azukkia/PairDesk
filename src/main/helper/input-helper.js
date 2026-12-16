@@ -19,7 +19,9 @@ const injector = await createInjector(logger);
 let guard = null;
 if (process.platform === 'win32' && injector.available) {
   try {
-    guard = (await import('../input/win32-guard.js')).createWin32Guard({ log: logger });
+    const real = (await import('../input/win32-guard.js')).createWin32Guard({ log: logger });
+    // Through the service's agent nothing is blocked.
+    guard = { check: () => (injector.viaAgent ? null : real.check()) };
   } catch (err) {
     log('warn', `[input] privilege guard unavailable: ${err.message}`);
   }
@@ -37,5 +39,39 @@ const core = createInputCore({
     : () => createCursorTracker({ log: logger, encodePng: pngDataUrl, scale: () => core.scale, intervalMs: 33 }),
 });
 
-parent.on('message', (e) => core.handleMain(e.data, e.ports));
+// Windows: the PairDesk service's agent, given by the main process while
+// an incoming session may control this computer (see win32.js).
+let agentConn = null;
+async function useAgent(agent) {
+  if (!injector.setAgent) return;
+  if (agentConn && !agentConn.closed && agent && agentConn.pipe === agent.pipe) return;
+  agentConn?.close();
+  agentConn = null;
+  injector.setAgent(null);
+  if (!agent) return;
+  try {
+    const { connectAgent } = await import('../system/agent-client.js');
+    const conn = await connectAgent(agent);
+    conn.pipe = agent.pipe;
+    agentConn = conn;
+    injector.setAgent(conn, { sas: () => parent.postMessage({ type: 'sas' }) });
+    conn.onClose(() => {
+      if (agentConn !== conn) return;
+      agentConn = null;
+      injector.setAgent(null);
+      log('warn', '[input] PairDesk service agent closed: direct input');
+    });
+    log('info', '[input] through the PairDesk service (administrator windows and secure desktop)');
+  } catch (err) {
+    log('warn', `[input] PairDesk service agent unavailable: ${err.message}`);
+  }
+}
+
+parent.on('message', (e) => {
+  if (e.data?.type === 'agent') {
+    useAgent(e.data.agent);
+    return;
+  }
+  core.handleMain(e.data, e.ports);
+});
 parent.postMessage({ type: 'ready', available: injector.available, reason: injector.reason || null, platform: process.platform });

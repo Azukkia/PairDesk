@@ -16,7 +16,8 @@ import path from 'node:path';
 import { utilityProcess, MessageChannelMain } from 'electron';
 
 export class NativeCapture {
-  constructor({ appPath, resourcesPath, packaged, log }) {
+  constructor({ appPath, resourcesPath, packaged, log, systemService = null }) {
+    this.systemService = systemService;
     this.entry = path.join(appPath, 'src', 'main', 'helper', 'capture-helper.js');
     this.dll = process.env.PAIRDESK_CAPTURE_DLL
       || (packaged
@@ -103,7 +104,8 @@ export class NativeCapture {
         resolve(msg);
       });
     });
-    child.postMessage({ type: 'start', id, rect, fps, dll: this.dll }, [port1]);
+    const agent = await this.systemService?.agent().catch(() => null);
+    child.postMessage({ type: 'start', id, rect, fps, dll: this.dll, agent }, [port1]);
     const res = await started;
     if (!res.ok || webContents.isDestroyed()) {
       port2.close();

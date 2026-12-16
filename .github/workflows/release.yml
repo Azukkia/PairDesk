@@ -102,6 +102,9 @@ jobs:
       - name: Build the screen capture without cursor (Windows)
         if: runner.os == 'Windows'
         run: npm run build:capture
+      - name: Build the PairDesk service (Windows)
+        if: runner.os == 'Windows'
+        run: npm run build:service
       - name: Add koffi's binaries for both Mac architectures
         if: runner.os == 'macOS'
         run: node scripts/koffi-mac.mjs
