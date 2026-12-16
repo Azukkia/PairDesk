@@ -70,7 +70,19 @@ export function createWin32Injector(log) {
   const pressedButtons = new Set();
   let failures = 0;
 
+  // The PairDesk service's agent (a SYSTEM process, see
+  // src/main/system/agent-client.js): its input also reaches windows run as
+  // administrator and the secure desktop. Null without the service.
+  let agent = null;
+  let onSas = null;
+
   function send(inputs) {
+    if (agent && !agent.closed) {
+      const buf = Buffer.alloc(inputs.length * INPUT_SIZE);
+      inputs.forEach((input, i) => koffi.encode(buf, i * INPUT_SIZE, INPUT, input));
+      agent.send(1, buf); // AGENT_INPUT
+      return;
+    }
     const sent = SendInput(inputs.length, inputs, INPUT_SIZE);
     if (sent !== inputs.length && failures++ < 5) {
       // Typically UIPI: the foreground window belongs to an elevated process.
@@ -128,7 +140,23 @@ export function createWin32Injector(log) {
       if (inputs.length) send(inputs);
     },
 
+    /** Injects through the service's agent from now on (null: directly again). */
+    setAgent(conn, { sas = null } = {}) {
+      agent = conn;
+      onSas = sas;
+    },
+
+    get viaAgent() {
+      return Boolean(agent && !agent.closed);
+    },
+
     key(code, down) {
+      // Ctrl+Alt+Del: no injected key press makes it, the service sends it.
+      const held = (a, b) => pressedKeys.has(a) || pressedKeys.has(b);
+      if (down && code === 'Delete' && onSas && agent && !agent.closed && held('ControlLeft', 'ControlRight') && held('AltLeft', 'AltRight')) {
+        onSas();
+        return;
+      }
       const input = keyInput(code, down);
       if (!input) return;
       send([input]);

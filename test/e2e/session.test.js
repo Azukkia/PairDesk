@@ -215,6 +215,14 @@ async function scenario(host, ctrl) {
     assert.ok(await viewer.evaluate(() => document.querySelector('.remote-pointer').hidden), 'hidden while the controller moves its mouse');
   }
 
+  // 4c. Windows with the PairDesk service installed (CI): input and capture go
+  // through its SYSTEM agent (administrator windows, secure desktop).
+  if (process.platform === 'win32' && process.env.PAIRDESK_E2E_SERVICE === '1') {
+    const hostLog = () => fs.readFileSync(path.join(host.profile, 'logs', 'main.log'), 'utf8');
+    await poll(() => hostLog().includes('[input] through the PairDesk service'), { message: 'input through the PairDesk service' });
+    await poll(() => hostLog().includes('(PairDesk service)'), { message: 'capture through the PairDesk service' });
+  }
+
   // 5. Remote click + keyboard: type into the host's partner ID field.
   const box = await host.main.evaluate(() => {
     const r = document.querySelector('#partner-id').getBoundingClientRect();

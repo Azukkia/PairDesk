@@ -25,6 +25,18 @@
 #include <cstdio>
 #include <cstring>
 
+// Built into the PairDesk service's agent (native/service), the capture
+// follows the input desktop: the normal one, or the secure desktop of a UAC
+// prompt or the lock screen, which only a SYSTEM process can duplicate.
+#ifdef PDC_AGENT
+void pdcSyncDesktop();
+#define PDC_SYNC_DESKTOP() pdcSyncDesktop()
+#define PDC_EXPORT
+#else
+#define PDC_SYNC_DESKTOP() ((void)0)
+#define PDC_EXPORT __declspec(dllexport)
+#endif
+
 namespace {
 
 template <typename T>
@@ -125,6 +137,7 @@ struct Capture {
   // 1 ok, 0 not possible right now (another desktop is shown), -1 error.
   int duplicate(char *err, int errLen) {
     releaseDuplication();
+    PDC_SYNC_DESKTOP();
     HRESULT hr = output->DuplicateOutput(device, &dup);
     if (hr == E_ACCESSDENIED || hr == DXGI_ERROR_SESSION_DISCONNECTED || hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) {
       retryAt = GetTickCount() + 250;
@@ -262,7 +275,7 @@ struct Capture {
 
 extern "C" {
 
-__declspec(dllexport) void *__cdecl pdcOpen(int left, int top, int width, int height, int halve, char *err, int errLen) {
+PDC_EXPORT void *__cdecl pdcOpen(int left, int top, int width, int height, int halve, char *err, int errLen) {
   if (err && errLen > 0) err[0] = 0;
   if (width <= 0 || height <= 0) {
     setError(err, errLen, "bad size", E_INVALIDARG);
@@ -281,16 +294,16 @@ __declspec(dllexport) void *__cdecl pdcOpen(int left, int top, int width, int he
   return cap;
 }
 
-__declspec(dllexport) int __cdecl pdcWidth(void *h) { return h ? static_cast<Capture *>(h)->outWidth() : 0; }
+PDC_EXPORT int __cdecl pdcWidth(void *h) { return h ? static_cast<Capture *>(h)->outWidth() : 0; }
 
-__declspec(dllexport) int __cdecl pdcHeight(void *h) { return h ? static_cast<Capture *>(h)->outHeight() : 0; }
+PDC_EXPORT int __cdecl pdcHeight(void *h) { return h ? static_cast<Capture *>(h)->outHeight() : 0; }
 
-__declspec(dllexport) int __cdecl pdcNext(void *h, int timeoutMs, uint8_t *dst, int dstSize, char *err, int errLen) {
+PDC_EXPORT int __cdecl pdcNext(void *h, int timeoutMs, uint8_t *dst, int dstSize, char *err, int errLen) {
   if (err && errLen > 0) err[0] = 0;
   if (!h || !dst) return -1;
   return static_cast<Capture *>(h)->next(timeoutMs, dst, dstSize, err, errLen);
 }
 
-__declspec(dllexport) void __cdecl pdcClose(void *h) { delete static_cast<Capture *>(h); }
+PDC_EXPORT void __cdecl pdcClose(void *h) { delete static_cast<Capture *>(h); }
 
 }  // extern "C"

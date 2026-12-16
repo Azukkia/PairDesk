@@ -61,6 +61,12 @@ win:
       to: capture
       filter:
         - PairDeskCapture.dll
+    # The PairDesk service (npm run build:service): administrator windows and
+    # the secure desktop. Installed by build/installer.nsh or from the settings.
+    - from: native/bin/win32-x64
+      to: service
+      filter:
+        - PairDeskService.exe
   artifactName: PairDesk-Setup-${version}.${ext}
 
 mac:

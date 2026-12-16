@@ -80,3 +80,46 @@ export function openWin32Capture(rect, { dll } = {}) {
     },
   };
 }
+
+/**
+ * The same capture done by the PairDesk service's agent (a SYSTEM process):
+ * it also shows the secure desktop (UAC prompts, lock screen). `agent` is
+ * { pipe, key } from the service. Same interface as openWin32Capture.
+ */
+export async function openAgentCapture(rect, { agent } = {}) {
+  const { connectAgent, AGENT_OPEN, AGENT_NEXT, AGENT_CLOSE } = await import('../system/agent-client.js');
+  const conn = await connectAgent(agent);
+  const args = Buffer.alloc(20);
+  [rect.x, rect.y, rect.width, rect.height, rect.width * rect.height > HALVE_ABOVE ? 1 : 0].forEach((v, i) => args.writeInt32LE(v, i * 4));
+  const res = await conn.request(AGENT_OPEN, args);
+  if (res.readInt32LE(0) !== 1) {
+    conn.close();
+    throw new Error(`agent: ${res.subarray(12).toString() || 'capture unavailable'}`);
+  }
+  const width = res.readInt32LE(4);
+  const height = res.readInt32LE(8);
+  let closed = false;
+  return {
+    width,
+    height,
+    stride: width * 4,
+    format: 'BGRX',
+    agent: true,
+    async grabAsync(timeoutMs) {
+      if (closed) return null;
+      const t = Buffer.alloc(4);
+      t.writeInt32LE(timeoutMs, 0);
+      const reply = await conn.request(AGENT_NEXT, t);
+      const result = reply.readInt32LE(0);
+      if (result === 1) return reply.subarray(4);
+      if (result === 0) return null;
+      throw new Error(`agent: ${reply.subarray(4).toString() || 'capture failed'}`);
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      conn.send(AGENT_CLOSE);
+      conn.close();
+    },
+  };
+}

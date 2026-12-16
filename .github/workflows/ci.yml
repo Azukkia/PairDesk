@@ -62,9 +62,18 @@ jobs:
         run: npm run build:camera
       - name: Build the screen capture without cursor (Desktop Duplication)
         run: npm run build:capture
-      - name: End-to-end test (real Windows desktop, SendInput)
+      - name: Build the PairDesk service and install it for the tests
+        shell: pwsh
+        run: |
+          npm run build:service
+          $electron = (Resolve-Path node_modules\electron\dist\electron.exe).Path
+          & native\bin\win32-x64\PairDeskService.exe --install --client $electron
+          if ($LASTEXITCODE -ne 0) { throw "service install failed ($LASTEXITCODE)" }
+          Get-Service PairDesk | Format-List Name, Status, StartType
+      - name: End-to-end test (real Windows desktop, through the PairDesk service)
         run: npm run test:e2e
         env:
+          PAIRDESK_E2E_SERVICE: "1"
           PAIRDESK_E2E_ARTIFACTS: ${{ runner.temp }}\e2e
       - uses: actions/upload-artifact@v4
         if: always()
@@ -75,9 +84,15 @@ jobs:
           retention-days: 7
       - name: Build the Windows installer
         run: npx electron-builder --win --x64 --publish never
+      - name: Allow the packaged application to use the service
+        shell: pwsh
+        run: |
+          & dist\win-unpacked\resources\service\PairDeskService.exe --install --client (Resolve-Path dist\win-unpacked\PairDesk.exe).Path
+          if ($LASTEXITCODE -ne 0) { throw "service install failed ($LASTEXITCODE)" }
       - name: End-to-end test of the packaged application
         run: npm run test:e2e
         env:
+          PAIRDESK_E2E_SERVICE: "1"
           PAIRDESK_PACKAGED_EXE: dist/win-unpacked/PairDesk.exe
           PAIRDESK_E2E_ARTIFACTS: ${{ runner.temp }}\e2e-packaged
       - name: Install with the setup program, test the installed copy, uninstall
@@ -89,6 +104,9 @@ jobs:
           $exe = Join-Path $dir 'PairDesk.exe'
           if (-not (Test-Path $exe)) { throw "PairDesk.exe was not installed in $dir" }
           Get-ChildItem $dir | Format-Table Name, Length
+          & (Join-Path $dir 'resources\service\PairDeskService.exe') --install --client $exe
+          if ($LASTEXITCODE -ne 0) { throw "service install failed ($LASTEXITCODE)" }
+          $env:PAIRDESK_E2E_SERVICE = '1'
           $env:PAIRDESK_PACKAGED_EXE = $exe
           $env:PAIRDESK_E2E_ARTIFACTS = Join-Path $env:RUNNER_TEMP 'e2e-installed'
           npm run test:e2e
@@ -99,6 +117,12 @@ jobs:
           # The uninstaller finishes from a copy of itself: wait for it.
           for ($i = 0; $i -lt 60 -and ((Test-Path $exe) -or (Test-Path $camera)); $i++) { Start-Sleep -Milliseconds 500 }
           if (Test-Path $camera) { throw 'PairDesk Camera is still registered after uninstalling' }
+          & "$env:ProgramFiles\PairDesk Service\PairDeskService.exe" --uninstall
+          if (Get-Service PairDesk -ErrorAction SilentlyContinue) { throw 'the PairDesk service is still installed' }
+      - name: PairDesk service log
+        if: always()
+        shell: pwsh
+        run: Get-Content "$env:ProgramData\PairDesk\service.log" -Tail 80 -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         with:
           name: PairDesk-Setup-windows
@@ -236,13 +260,15 @@ jobs:
         run: bash .github/scripts/android-signing.sh
       - name: Tests and release APK
         working-directory: android
-        run: ./gradlew --no-daemon :core:test :app:testDebugUnitTest :app:assembleRelease
-      - name: Check the signature, name the APK PairDesk.apk
+        run: ./gradlew --no-daemon :core:test :app:testStandardDebugUnitTest :app:assembleRelease
+      - name: Check the signatures, name the APKs PairDesk.apk and PairDesk-full.apk
         run: bash .github/scripts/android-apk.sh "$RUNNER_TEMP/apk"
       - uses: actions/upload-artifact@v4
         with:
           name: PairDesk-android
-          path: ${{ runner.temp }}/apk/PairDesk.apk
+          path: |
+            ${{ runner.temp }}/apk/PairDesk.apk
+            ${{ runner.temp }}/apk/PairDesk-full.apk
           if-no-files-found: error
           retention-days: 30
       - uses: actions/upload-artifact@v4

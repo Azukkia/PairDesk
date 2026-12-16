@@ -21,7 +21,18 @@ process.on('unhandledRejection', (err) => log('error', `[capture-helper] ${err?.
 const MAX_IN_FLIGHT = 1;
 
 async function openBackend(rect, options) {
-  if (process.platform === 'win32') return (await import('../capture/capture-win32.js')).openWin32Capture(rect, options);
+  if (process.platform === 'win32') {
+    const win = await import('../capture/capture-win32.js');
+    // Through the PairDesk service when installed: the secure desktop too.
+    if (options.agent) {
+      try {
+        return await win.openAgentCapture(rect, options);
+      } catch (err) {
+        log('warn', `[capture] service agent unavailable (${err.message}): direct capture`);
+      }
+    }
+    return win.openWin32Capture(rect, options);
+  }
   if (process.platform === 'linux') return (await import('../capture/capture-x11.js')).openX11Capture(rect, options);
   throw new Error(`no native capture on ${process.platform}`);
 }
@@ -109,7 +120,7 @@ function send(cur, frame) {
   cur.frames++;
 }
 
-async function start({ id, rect, fps, dll }, port) {
+async function start({ id, rect, fps, dll, agent }, port) {
   stop();
   const cur = { id, port, fps: Math.max(1, Math.min(60, Number(fps) || 30)), inFlight: 0, sentAt: 0, frames: 0, stopped: false };
   current = cur;
@@ -122,7 +133,7 @@ async function start({ id, rect, fps, dll }, port) {
   port.on('close', () => stop(cur));
   port.start();
   try {
-    cur.cap = await openBackend(rect, { fps: cur.fps, dll });
+    cur.cap = await openBackend(rect, { fps: cur.fps, dll, agent });
   } catch (err) {
     parent.postMessage({ type: 'started', id, ok: false, error: err.message });
     stop(cur);
@@ -132,7 +143,7 @@ async function start({ id, rect, fps, dll }, port) {
     cur.cap.close();
     return;
   }
-  log('info', `[capture] ${rect.width}x${rect.height} at (${rect.x}, ${rect.y}), ${cur.fps} fps → ${cur.cap.width}x${cur.cap.height}`);
+  log('info', `[capture] ${rect.width}x${rect.height} at (${rect.x}, ${rect.y}), ${cur.fps} fps → ${cur.cap.width}x${cur.cap.height}${cur.cap.agent ? ' (PairDesk service)' : ''}`);
   parent.postMessage({ type: 'started', id, ok: true, width: cur.cap.width, height: cur.cap.height });
   if (cur.cap.grabAsync) loop(cur);
   else tick(cur);

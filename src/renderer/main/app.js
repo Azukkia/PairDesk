@@ -455,6 +455,35 @@ function select(key, options) {
   return sel;
 }
 
+// Windows: the PairDesk service (src/main/system/system-service.js).
+function serviceSetting() {
+  const status = h('div', { class: 'help', id: 'service-status', style: { marginTop: '6px' } });
+  const buttons = h('div', { class: 'row' });
+  const run = async (channel, btn) => {
+    btn.disabled = true;
+    const res = await api.invoke(channel);
+    if (!res.ok) toast(res.error === 'cancelled' ? t('settings.serviceCancelled') : t('settings.serviceFailed', { error: res.error }), { type: res.error === 'cancelled' ? 'info' : 'error' });
+    render(res.status);
+  };
+  const render = (st) => {
+    if (!st?.supported) {
+      status.textContent = '';
+      clear(buttons);
+      return;
+    }
+    status.textContent = !st.installed ? t('settings.serviceOff') : st.current ? t('settings.serviceOn') : t('settings.serviceOld');
+    const install = h('button', { class: 'btn small primary', id: 'service-install' }, st.installed ? t('settings.serviceUpdate') : t('settings.serviceInstall'));
+    install.onclick = () => run('system:install', install);
+    const remove = h('button', { class: 'btn small', id: 'service-remove' }, t('settings.serviceRemove'));
+    remove.onclick = () => run('system:uninstall', remove);
+    clear(buttons, !st.installed || !st.current ? install : null, st.installed ? remove : null);
+  };
+  api.invoke('system:status').then(render, () => {});
+  return h('div', { class: 'setting' },
+    h('div', { class: 'text' }, h('div', null, t('settings.service')), h('div', { class: 'help' }, t('settings.serviceHelp')), status),
+    h('div', { class: 'control' }, buttons));
+}
+
 function SettingsPage() {
   const s = state.settings;
   const nameInput = h('input', { class: 'input', id: 'set-displayName', value: s.displayName, placeholder: state.hostname, maxlength: 64 });
@@ -485,7 +514,8 @@ function SettingsPage() {
     settingRow(t('settings.allowControl'), t('settings.allowControlHelp'), toggle('allowControl')),
     settingRow(t('settings.allowFileTransfer'), null, toggle('allowFileTransfer')),
     settingRow(t('settings.allowClipboard'), null, toggle('allowClipboard')),
-    state.platform === 'win32' ? settingRow(t('settings.shareAudio'), null, toggle('shareAudio')) : null);
+    state.platform === 'win32' ? settingRow(t('settings.shareAudio'), null, toggle('shareAudio')) : null,
+    state.platform === 'win32' ? serviceSetting() : null);
 
   // Network
   const serverInput = h('input', { class: 'input', id: 'set-serverUrl', value: s.serverUrl, placeholder: 'wss://pairdesk.example.com/ws', spellcheck: 'false' });

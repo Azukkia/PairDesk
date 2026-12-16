@@ -10,8 +10,9 @@ import { EventEmitter } from 'node:events';
 import { utilityProcess, MessageChannelMain, screen } from 'electron';
 
 export class InputService extends EventEmitter {
-  constructor({ appPath, log }) {
+  constructor({ appPath, log, systemService = null }) {
     super();
+    this.systemService = systemService; // Windows: the PairDesk service (src/main/system)
     this.entry = path.join(appPath, 'src', 'main', 'helper', 'input-helper.js');
     this.log = log;
     this.child = null;
@@ -111,6 +112,15 @@ export class InputService extends EventEmitter {
     const { swapKeys, ...session } = this.session;
     this.#post({ type: 'session', ...session });
     this.#post({ type: 'keys', id: session.id, swap: swapKeys });
+    // While remote control is allowed, input goes through the PairDesk
+    // service's agent when it is installed (administrator windows, secure desktop).
+    if (!session.control) this.#post({ type: 'agent', agent: null });
+    else if (this.systemService) {
+      const id = session.id;
+      this.systemService.agent().then((agent) => {
+        if (agent && this.session?.id === id && this.session.control) this.#post({ type: 'agent', agent });
+      }, () => {});
+    }
   }
 
   #onMessage(msg) {
@@ -129,6 +139,10 @@ export class InputService extends EventEmitter {
         }
         break;
       }
+      case 'sas':
+        // Ctrl+Alt+Del from the controller (only the service can send it).
+        this.systemService?.sas();
+        break;
       case 'state':
         this.blocked = msg.blocked || null;
         this.emit('blocked', this.blocked);
@@ -149,6 +163,7 @@ export class InputService extends EventEmitter {
       this.session = null;
       this.renderer = null;
       this.#post({ type: 'session', id: null });
+      this.#post({ type: 'agent', agent: null });
       return;
     }
     this.session = { id: state.id, control: Boolean(state.control), rect: state.rect, scale: state.scale || 1, swapKeys: Boolean(state.swapKeys) };

@@ -25,6 +25,7 @@ import { clipboardSequence, createClipboardFiles } from './clipboard-native.js';
 import { ClipboardTransfers } from './clipboard-transfer.js';
 import { VirtualCamera } from './camera/virtual-camera.js';
 import { NativeCapture } from './capture/native-capture.js';
+import { SystemService } from './system/system-service.js';
 import { qrRows } from './qr.js';
 import { createTranslator, resolveLanguage } from '../shared/i18n.js';
 import { MIN_PERMANENT_PASSWORD_LENGTH, normalizeId, isValidId } from '../shared/protocol.js';
@@ -150,7 +151,8 @@ async function main() {
   // macOS privacy permissions needed to be controlled (null elsewhere).
   const permissions = createPermissions({ systemPreferences, desktopCapturer, openExternal: (url) => shell.openExternal(url), log });
 
-  const input = new InputService({ appPath, log });
+  const systemService = new SystemService({ appPath, resourcesPath: process.resourcesPath, packaged: app.isPackaged, log });
+  const input = new InputService({ appPath, log, systemService });
   await input.start();
   const clipboardSync = new ClipboardSync({
     clipboard, ClipboardItem, files: createClipboardFiles({ log }), getSequence: clipboardSequence(log), log,
@@ -184,7 +186,7 @@ async function main() {
   let sessions;
   const network = new Network({ settings, config, log, canAccept: () => sessions.canAccept() });
   const virtualCamera = new VirtualCamera({ appPath, resourcesPath: process.resourcesPath, packaged: app.isPackaged, log });
-  const nativeCapture = new NativeCapture({ appPath, resourcesPath: process.resourcesPath, packaged: app.isPackaged, log });
+  const nativeCapture = new NativeCapture({ appPath, resourcesPath: process.resourcesPath, packaged: app.isPackaged, log, systemService });
   sessions = new SessionManager({
     network, settings, input, clipboard: clipboardSync, clipTransfers, files, windows, virtualCamera, nativeCapture, log, appVersion: app.getVersion(), notify,
     // The translator changes with the language setting.
@@ -363,6 +365,9 @@ async function main() {
   // The Android app is offered once a release carries it (the link points to
   // the latest release's APK).
   let apkAvailable = false;
+  handle('system:status', ['main'], () => systemService.status());
+  handle('system:install', ['main'], async () => ({ ...(await systemService.install()), status: await systemService.status() }));
+  handle('system:uninstall', ['main'], async () => ({ ...(await systemService.uninstall()), status: await systemService.status() }));
   handle('app:android', ['main'], async () => {
     if (!apkAvailable) {
       try {
