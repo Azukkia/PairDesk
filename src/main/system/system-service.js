@@ -11,8 +11,13 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 
 const SERVICE_PIPE = '\\\\.\\pipe\\PairDeskService';
+
+function underProgramFiles(file) {
+  const pf = process.env.ProgramW6432 || process.env.ProgramFiles;
+  return Boolean(pf) && path.resolve(file).toLowerCase().startsWith(`${path.resolve(pf).toLowerCase()}\\`);
+}
 // Version of native/service/service.cpp (PDS_VERSION) bundled with this app.
-export const BUNDLED_SERVICE_VERSION = '1';
+export const BUNDLED_SERVICE_VERSION = '2';
 
 /** One command on the service pipe; resolves its answer line ("ok …" / "err …") or null. */
 function ask(command, timeoutMs = 8000) {
@@ -54,7 +59,41 @@ export class SystemService {
     if (process.platform !== 'win32') return { supported: false, installed: false };
     const answer = await ask('ping', 2000);
     const version = answer?.startsWith('ok ') ? answer.slice(3) : null;
-    return { supported: this.supported, installed: Boolean(version), version, current: version === BUNDLED_SERVICE_VERSION };
+    return {
+      supported: this.supported,
+      installed: Boolean(version),
+      version,
+      current: version === BUNDLED_SERVICE_VERSION,
+      // Access before logon runs this PairDesk.exe as SYSTEM: Program Files only.
+      perMachine: underProgramFiles(process.execPath),
+    };
+  }
+
+  // ── Access before Windows logon (see native/service/service.cpp) ──
+
+  /** Gives the service this PairDesk's identity and settings; resolves { ok, error }. */
+  async hostConfig(config) {
+    const answer = await ask(`system-host-config ${JSON.stringify(config)}`);
+    return answer === 'ok' ? { ok: true } : { ok: false, error: answer?.replace(/^err /, '') || 'no service' };
+  }
+
+  async hostOff() {
+    return (await ask('system-host-off')) === 'ok';
+  }
+
+  /** The user's PairDesk is running: 'go' (go online), 'wait' (the system host serves a session) or null (no service). */
+  async userOnline() {
+    const answer = await ask('user-online', 4000);
+    return answer === 'ok go' ? 'go' : answer === 'ok wait' ? 'wait' : null;
+  }
+
+  userOffline() {
+    return ask('user-offline', 2000);
+  }
+
+  /** From the system host: whether somebody is connected to it. */
+  hostBusy(busy) {
+    return ask(`host-busy ${busy ? 1 : 0}`, 3000);
   }
 
   /**

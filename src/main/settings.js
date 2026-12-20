@@ -26,6 +26,8 @@ export const DEFAULTS = Object.freeze({
   allowFileTransfer: true,
   allowClipboard: true,
   shareAudio: true,
+  // Windows: reachable before logon through the PairDesk service (system host)
+  systemHost: false,
   // Network
   networkMode: 'public',
   serverUrl: '',

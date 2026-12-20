@@ -36,6 +36,12 @@ const E2E = process.env.PAIRDESK_E2E === '1';
 
 // ───────────── early setup (before "ready") ─────────────
 
+// Windows: a hidden PairDesk run as SYSTEM by the PairDesk service while the
+// user's own PairDesk is not running, e.g. before anybody logged on
+// (native/service/service.cpp, "system host"): same ID and personal password.
+const SYSTEM_HOST = process.platform === 'win32' && process.argv.includes('--pairdesk-system-host');
+if (SYSTEM_HOST) app.commandLine.appendSwitch('no-sandbox');
+
 const profileArg = process.argv.find((a) => a.startsWith('--pairdesk-profile='));
 const profile = profileArg ? profileArg.split('=').slice(1).join('=') : process.env.PAIRDESK_PROFILE;
 if (profile) app.setPath('userData', path.resolve(profile));
@@ -128,6 +134,41 @@ function registerAppProtocol() {
   });
 }
 
+// ───────────── access before logon (Windows) ─────────────
+
+// The settings the user's PairDesk hands to the system host (through the
+// service, stored where only SYSTEM and administrators can read them).
+const HOST_KEYS = ['deviceId', 'deviceKey', 'displayName', 'language', 'networkMode', 'serverUrl', 'customIce', 'allowFileTransfer', 'allowClipboard', 'shareAudio'];
+
+function systemHostConfig(settings) {
+  const config = Object.fromEntries(HOST_KEYS.map((k) => [k, settings.get(k)]));
+  if (!config.displayName) config.displayName = os.hostname();
+  config.prs = settings.unseal(settings.get('permanentPrs'))?.toString('base64') || null;
+  return config;
+}
+
+/** System host: the identity and settings of the user's PairDesk. */
+function applySystemHostConfig(settings) {
+  const file = path.join(process.env.ProgramData || 'C:\\ProgramData', 'PairDesk', 'system-host', 'config.json');
+  let config;
+  try {
+    config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    log.error(`[system-host] no configuration: ${err.message}`);
+    app.exit(1);
+    return;
+  }
+  for (const key of HOST_KEYS) if (config[key] != null) settings.set(key, config[key]);
+  settings.set('permanentPrs', config.prs ? { enc: 'none', data: config.prs } : null);
+  // Nobody is there to accept a request or read a temporary password.
+  const fixed = {
+    allowIncoming: true, useRandomPassword: false, confirmIncoming: false, allowControl: true, regeneratePasswordAfterSession: false,
+    launchAtStartup: false, autoCheckUpdates: false, closeToTray: true, systemHost: false,
+  };
+  for (const [key, value] of Object.entries(fixed)) settings.set(key, value);
+  log.info(`[system-host] started for ${config.deviceId}`);
+}
+
 // ───────────── application ─────────────
 
 async function main() {
@@ -142,6 +183,7 @@ async function main() {
     decrypt: (b) => safeStorage.decryptString(b),
   });
   settings.on('error', (err) => log.error(`[settings] ${err.message}`));
+  if (SYSTEM_HOST) applySystemHostConfig(settings);
 
   let lang = resolveLanguage(settings.get('language'), app.getLocale());
   let t = createTranslator(lang);
@@ -165,7 +207,7 @@ async function main() {
 
   let notifiedAt = 0;
   const notify = (title, body, onClick) => {
-    if (E2E || !Notification.isSupported()) return;
+    if (E2E || SYSTEM_HOST || !Notification.isSupported()) return;
     const n = new Notification({ title, body, icon: path.join(appPath, 'assets', 'icon.png') });
     n.on('click', onClick || (() => windows.showMain()));
     n.show();
@@ -313,6 +355,17 @@ async function main() {
     if ('useRandomPassword' in changed || 'passwordLength' in changed) network.regeneratePassword();
     if ('autoCheckUpdates' in changed) updater.schedule(settings.get('autoCheckUpdates'));
     if ('allowControl' in changed) sessions.syncInput();
+    if (!SYSTEM_HOST && settings.get('systemHost') && HOST_KEYS.concat('permanentPrs').some((k) => k in changed)) {
+      // No personal password any more: nothing to reach the computer with.
+      if (!settings.get('permanentPrs')) {
+        systemService.hostOff();
+        settings.set('systemHost', false);
+      } else {
+        systemService.hostConfig(systemHostConfig(settings)).then((res) => {
+          if (!res.ok) log.warn(`[system-host] configuration not updated: ${res.error}`);
+        });
+      }
+    }
     pushState();
   });
 
@@ -366,6 +419,17 @@ async function main() {
   // the latest release's APK).
   let apkAvailable = false;
   handle('system:status', ['main'], () => systemService.status());
+  handle('system:host', ['main'], async (_ctx, enabled) => {
+    if (!enabled) {
+      await systemService.hostOff();
+      settings.set('systemHost', false);
+      return { ok: true };
+    }
+    if (!settings.get('permanentPrs')) return { ok: false, error: 'no-password' };
+    const res = await systemService.hostConfig(systemHostConfig(settings));
+    if (res.ok) settings.set('systemHost', true);
+    return res;
+  });
   handle('system:install', ['main'], async () => ({ ...(await systemService.install()), status: await systemService.status() }));
   handle('system:uninstall', ['main'], async () => ({ ...(await systemService.uninstall()), status: await systemService.status() }));
   handle('app:android', ['main'], async () => {
@@ -537,9 +601,37 @@ async function main() {
 
   // ───────────── start ─────────────
 
-  network.start();
-  sessions.attach(network.signaling);
-  windows.createMain({ show: !startHidden });
+  const startNetwork = () => {
+    network.start();
+    sessions.attach(network.signaling);
+    pushState();
+  };
+  if (SYSTEM_HOST) {
+    // Tells the service whether somebody is connected (it then keeps this
+    // PairDesk running when the user's own one starts).
+    let busy = null;
+    sessions.on('changed', () => {
+      const now = Boolean(sessions.host);
+      if (now !== busy) systemService.hostBusy((busy = now));
+    });
+    startNetwork();
+  } else if (process.platform === 'win32' && settings.get('systemHost')) {
+    // The system host may hold our ID: online once the service stopped it
+    // (at once, unless somebody is connected to it), then a heartbeat.
+    (async () => {
+      for (;;) {
+        const answer = await systemService.userOnline();
+        if (answer !== 'wait') break;
+        log.info('[system-host] a session is in progress through the system host: waiting');
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+      startNetwork();
+      setInterval(() => systemService.userOnline(), 10_000).unref();
+    })();
+  } else {
+    startNetwork();
+  }
+  windows.createMain({ show: !startHidden && !SYSTEM_HOST });
   // Quitting while somebody is connected is confirmed.
   const requestQuit = async () => {
     if (sessions.hasActiveSessions()) {
@@ -555,7 +647,7 @@ async function main() {
     windows.showMain();
     windows.sendToMain('app:navigate', page);
   };
-  tray = createTray({
+  if (!SYSTEM_HOST) tray = createTray({
     appPath,
     t,
     id: network.myId,
@@ -570,9 +662,9 @@ async function main() {
     if (process.platform === 'darwin') setMacMenu(t, { onAbout: () => showPage('about'), onSettings: () => showPage('settings'), onQuit: requestQuit });
   };
   refreshMenu();
-  applyLaunchAtStartup(settings.get('launchAtStartup'));
-  updater.schedule(settings.get('autoCheckUpdates') && !E2E);
-  if (app.isPackaged && !E2E) app.setAsDefaultProtocolClient('pairdesk');
+  if (!SYSTEM_HOST) applyLaunchAtStartup(settings.get('launchAtStartup'));
+  updater.schedule(settings.get('autoCheckUpdates') && !E2E && !SYSTEM_HOST);
+  if (app.isPackaged && !E2E && !SYSTEM_HOST) app.setAsDefaultProtocolClient('pairdesk');
 
   const openDeepLink = (id) => {
     if (!id) return;
@@ -592,6 +684,7 @@ async function main() {
   app.on('activate', () => windows.showMain());
   app.on('before-quit', () => {
     quitting = true;
+    if (!SYSTEM_HOST && settings.get('systemHost')) systemService.userOffline();
     sessions.endAll(); // also tells the input helper to release every key and button
     input.beginShutdown();
     settings.saveNow();

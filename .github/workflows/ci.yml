@@ -119,6 +119,34 @@ jobs:
           if (Test-Path $camera) { throw 'PairDesk Camera is still registered after uninstalling' }
           & "$env:ProgramFiles\PairDesk Service\PairDeskService.exe" --uninstall
           if (Get-Service PairDesk -ErrorAction SilentlyContinue) { throw 'the PairDesk service is still installed' }
+      - name: Install for all users (service included), access before logon, uninstall
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\PairDesk-Setup-*.exe | Select-Object -First 1
+          Start-Process -FilePath $setup.FullName -ArgumentList '/S','/allusers' -Wait
+          $exe = Join-Path $env:ProgramFiles 'PairDesk\PairDesk.exe'
+          if (-not (Test-Path $exe)) { throw "PairDesk.exe was not installed in Program Files" }
+          $svc = Get-Service PairDesk -ErrorAction SilentlyContinue
+          if (-not $svc -or $svc.Status -ne 'Running') { throw 'the setup program did not install and start the PairDesk service' }
+          # Access before logon: what the settings would hand to the service.
+          $dir = Join-Path $env:ProgramData 'PairDesk\system-host'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          '{"deviceId":"412345678","displayName":"CI system host","networkMode":"public","prs":null}' | Set-Content -Encoding ascii (Join-Path $dir 'config.json')
+          New-ItemProperty -Path 'HKLM:\SOFTWARE\PairDesk\Service' -Name SystemHostExe -Value $exe -PropertyType String -Force | Out-Null
+          $log = Join-Path $dir 'profile\logs\main.log'
+          for ($i = 0; $i -lt 90 -and -not ((Test-Path $log) -and (Select-String -Path $log -Pattern '\[network\] using' -Quiet)); $i++) { Start-Sleep 1 }
+          if (-not (Test-Path $log)) { throw 'the service did not start the system host' }
+          Get-Content $log -Tail 20
+          if (-not (Select-String -Path $log -Pattern '\[system-host\] started for 412345678' -Quiet)) { throw 'the system host did not take the configuration' }
+          $owner = (Get-CimInstance Win32_Process -Filter "Name='PairDesk.exe'" | Select-Object -First 1 | Invoke-CimMethod -MethodName GetOwner)
+          "system host runs as $($owner.Domain)\$($owner.User)"
+          if ($owner.User -ne 'SYSTEM') { throw 'the system host does not run as SYSTEM' }
+          Remove-Item (Join-Path $dir 'config.json')
+          for ($i = 0; $i -lt 20 -and (Get-Process PairDesk -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
+          if (Get-Process PairDesk -ErrorAction SilentlyContinue) { throw 'the system host is still running without configuration' }
+          Start-Process -FilePath (Join-Path $env:ProgramFiles 'PairDesk\Uninstall PairDesk.exe') -ArgumentList '/S','/allusers' -Wait
+          for ($i = 0; $i -lt 60 -and (Get-Service PairDesk -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
+          if (Get-Service PairDesk -ErrorAction SilentlyContinue) { throw 'the uninstaller did not remove the PairDesk service' }
       - name: PairDesk service log
         if: always()
         shell: pwsh

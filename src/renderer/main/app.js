@@ -463,7 +463,7 @@ function serviceSetting() {
     btn.disabled = true;
     const res = await api.invoke(channel);
     if (!res.ok) toast(res.error === 'cancelled' ? t('settings.serviceCancelled') : t('settings.serviceFailed', { error: res.error }), { type: res.error === 'cancelled' ? 'info' : 'error' });
-    render(res.status);
+    renderAll(res.status);
   };
   const render = (st) => {
     if (!st?.supported) {
@@ -478,10 +478,39 @@ function serviceSetting() {
     remove.onclick = () => run('system:uninstall', remove);
     clear(buttons, !st.installed || !st.current ? install : null, st.installed ? remove : null);
   };
-  api.invoke('system:status').then(render, () => {});
-  return h('div', { class: 'setting' },
-    h('div', { class: 'text' }, h('div', null, t('settings.service')), h('div', { class: 'help' }, t('settings.serviceHelp')), status),
-    h('div', { class: 'control' }, buttons));
+  // Access before Windows logon (system host, see src/main/main.js).
+  const hostNote = h('div', { class: 'help', id: 'system-host-note', style: { marginTop: '6px' } });
+  const hostInput = h('input', { type: 'checkbox', id: 'set-systemHost', checked: Boolean(state.settings.systemHost) });
+  hostInput.addEventListener('change', async () => {
+    hostInput.disabled = true;
+    const res = await api.invoke('system:host', hostInput.checked);
+    hostInput.disabled = false;
+    if (!res.ok) {
+      hostInput.checked = false;
+      toast(t('settings.serviceFailed', { error: res.error }), { type: 'error' });
+    }
+  });
+  const hostRow = h('div', { class: 'setting', hidden: true },
+    h('div', { class: 'text' }, h('div', null, t('settings.systemHost')), h('div', { class: 'help' }, t('settings.systemHostHelp')), hostNote),
+    h('div', { class: 'control' }, h('label', { class: 'switch' }, hostInput, h('span'))));
+  const renderHost = (st) => {
+    hostRow.hidden = !st?.supported;
+    const missing = !st?.installed || !st.current ? 'settings.systemHostNeedsService'
+      : !st.perMachine ? 'settings.systemHostNeedsAllUsers'
+        : !state.settings.hasPermanentPassword ? 'settings.systemHostNeedsPassword' : null;
+    hostNote.textContent = missing ? t(missing) : '';
+    hostInput.disabled = Boolean(missing) && !state.settings.systemHost;
+  };
+  const renderAll = (st) => {
+    render(st);
+    renderHost(st);
+  };
+  api.invoke('system:status').then(renderAll, () => {});
+  return h('div', null,
+    h('div', { class: 'setting' },
+      h('div', { class: 'text' }, h('div', null, t('settings.service')), h('div', { class: 'help' }, t('settings.serviceHelp')), status),
+      h('div', { class: 'control' }, buttons)),
+    hostRow);
 }
 
 function SettingsPage() {
