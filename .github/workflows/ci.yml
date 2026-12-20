@@ -138,9 +138,9 @@ jobs:
           if (-not (Test-Path $log)) { throw 'the service did not start the system host' }
           Get-Content $log -Tail 20
           if (-not (Select-String -Path $log -Pattern '\[system-host\] started for 412345678' -Quiet)) { throw 'the system host did not take the configuration' }
-          $owner = (Get-CimInstance Win32_Process -Filter "Name='PairDesk.exe'" | Select-Object -First 1 | Invoke-CimMethod -MethodName GetOwner)
-          "system host runs as $($owner.Domain)\$($owner.User)"
-          if ($owner.User -ne 'SYSTEM') { throw 'the system host does not run as SYSTEM' }
+          $owners = @(Get-Process PairDesk -IncludeUserName -ErrorAction SilentlyContinue | ForEach-Object { $_.UserName } | Sort-Object -Unique)
+          "system host runs as $($owners -join ', ')"
+          if (-not $owners -or ($owners | Where-Object { $_ -notmatch '\\SYSTEM$' })) { throw 'the system host does not run as SYSTEM' }
           Remove-Item (Join-Path $dir 'config.json')
           for ($i = 0; $i -lt 20 -and (Get-Process PairDesk -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
           if (Get-Process PairDesk -ErrorAction SilentlyContinue) { throw 'the system host is still running without configuration' }
