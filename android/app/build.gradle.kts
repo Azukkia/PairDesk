@@ -21,8 +21,8 @@ android {
         // Announced to peers in intro / accepted (`appVersion`): the desktop
         // gates features on it, so it follows the desktop release that this
         // app is compatible with, not the package.json of the working tree.
-        versionCode = 10301
-        versionName = "1.3.1"
+        versionCode = 10302
+        versionName = "1.3.2"
     }
 
     signingConfigs {

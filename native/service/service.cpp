@@ -25,6 +25,18 @@
 //
 // Service pipe protocol (text lines): "ping" → "ok <version>",
 // "agent" → "ok <pipe name> <key>", "sas" → "ok" (Ctrl+Alt+Del); else "err <reason>".
+//
+// Access before Windows logon (like TeamViewer): "system-host-config <json>"
+// (from a PairDesk.exe installed in Program Files only) stores the identity
+// and personal password of that PairDesk (ProgramData\PairDesk\system-host,
+// SYSTEM and administrators only). Whenever the user's own PairDesk is not
+// running (Windows just started, nobody logged on, logged off...), the
+// service then runs a hidden PairDesk as SYSTEM in the console session
+// ("system host", --pairdesk-system-host), reachable with that ID and
+// password. The user's PairDesk sends "user-online" every few seconds: the
+// answer is "ok go" once the system host stopped (immediately when nobody is
+// connected to it), "ok wait" while it serves a session (it reports this
+// with "host-busy 1/0"). "system-host-off" removes the configuration.
 // Agent pipe protocol: the client sends the 64-character key, the agent
 // answers one byte (1). Then messages [u32 type][u32 length][payload],
 // answers with the same header:
@@ -39,6 +51,7 @@
 #include "../capture/capture.cpp"
 
 #include <bcrypt.h>
+#include <wtsapi32.h>
 #include <sddl.h>
 
 #include <atomic>
@@ -49,7 +62,7 @@
 #include <thread>
 #include <vector>
 
-#define PDS_VERSION "1"
+#define PDS_VERSION "2"
 
 namespace {
 
@@ -364,7 +377,8 @@ bool ClientAllowed(const std::wstring &image) {
   return allowed;
 }
 
-bool StartAgent(DWORD session, Agent &agent, std::string &error) {
+// A primary SYSTEM token for a process started in `session`.
+HANDLE SystemToken(DWORD session, std::string &error) {
   EnablePrivilege(SE_TCB_NAME);
   EnablePrivilege(SE_ASSIGNPRIMARYTOKEN_NAME);
   EnablePrivilege(SE_INCREASE_QUOTA_NAME);
@@ -373,14 +387,20 @@ bool StartAgent(DWORD session, Agent &agent, std::string &error) {
       !DuplicateTokenEx(own, MAXIMUM_ALLOWED, nullptr, SecurityIdentification, TokenPrimary, &token)) {
     error = "token";
     if (own) CloseHandle(own);
-    return false;
+    return nullptr;
   }
   CloseHandle(own);
   if (!SetTokenInformation(token, TokenSessionId, &session, sizeof(session))) {
     error = "session " + std::to_string(GetLastError());
     CloseHandle(token);
-    return false;
+    return nullptr;
   }
+  return token;
+}
+
+bool StartAgent(DWORD session, Agent &agent, std::string &error) {
+  HANDLE token = SystemToken(session, error);
+  if (!token) return false;
   SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
   HANDLE readEnd, writeEnd;
   if (!CreatePipe(&readEnd, &writeEnd, &sa, 0)) {
@@ -427,6 +447,150 @@ bool StartAgent(DWORD session, Agent &agent, std::string &error) {
   return false;
 }
 
+// ───────────────────────────── system host ─────────────────────────────
+
+std::mutex hostMutex;
+HANDLE hostProcess = nullptr;
+HANDLE hostJob = nullptr;  // the whole PairDesk process tree
+DWORD hostSession = 0;
+std::atomic<bool> hostBusy{false};
+std::atomic<ULONGLONG> userSeenAt{0};
+ULONGLONG serviceStartedAt = 0;
+
+std::wstring SystemHostDir() {
+  wchar_t dir[MAX_PATH];
+  if (!GetEnvironmentVariableW(L"ProgramData", dir, MAX_PATH)) return L"";
+  return std::wstring(dir) + L"\\PairDesk\\system-host";
+}
+
+bool HostRunning() { return hostProcess && WaitForSingleObject(hostProcess, 0) == WAIT_TIMEOUT; }
+
+void StopHost(const char *why) {
+  if (!hostProcess) return;
+  if (HostRunning()) Log("[service] system host stopped (%s)", why);
+  if (hostJob) {
+    TerminateJobObject(hostJob, 0);
+    CloseHandle(hostJob);
+    hostJob = nullptr;
+  }
+  TerminateProcess(hostProcess, 0);
+  CloseHandle(hostProcess);
+  hostProcess = nullptr;
+  hostBusy = false;
+}
+
+// The PairDesk.exe to run as the system host (recorded with the configuration).
+std::wstring HostExe() {
+  HKEY key;
+  wchar_t buf[MAX_PATH * 2] = {};
+  DWORD size = sizeof(buf) - sizeof(wchar_t);
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kRegKey, 0, KEY_READ, &key) != ERROR_SUCCESS) return L"";
+  LONG r = RegQueryValueExW(key, L"SystemHostExe", nullptr, nullptr, reinterpret_cast<BYTE *>(buf), &size);
+  RegCloseKey(key);
+  return r == ERROR_SUCCESS ? std::wstring(buf) : L"";
+}
+
+void StartHost(DWORD session) {
+  std::wstring exe = HostExe();
+  std::wstring dir = SystemHostDir();
+  if (exe.empty() || GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+  std::string error;
+  HANDLE token = SystemToken(session, error);
+  if (!token) {
+    Log("[service] system host: %s", error.c_str());
+    return;
+  }
+  std::wstring cmd = L"\"" + exe + L"\" --pairdesk-system-host --hidden --no-sandbox \"--pairdesk-profile=" + dir + L"\\profile\"";
+  STARTUPINFOW si = {};
+  si.cb = sizeof(si);
+  wchar_t desktop[] = L"winsta0\\default";
+  si.lpDesktop = desktop;
+  PROCESS_INFORMATION pi = {};
+  BOOL ok = CreateProcessAsUserW(token, exe.c_str(), &cmd[0], nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP, nullptr,
+                                 DirOf(exe).c_str(), &si, &pi);
+  DWORD lastError = GetLastError();
+  CloseHandle(token);
+  if (!ok) {
+    Log("[service] system host: CreateProcessAsUser failed (%lu)", lastError);
+    return;
+  }
+  hostJob = CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  SetInformationJobObject(hostJob, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+  AssignProcessToJobObject(hostJob, pi.hProcess);
+  ResumeThread(pi.hThread);
+  CloseHandle(pi.hThread);
+  hostProcess = pi.hProcess;
+  hostSession = session;
+  hostBusy = false;
+  Log("[service] system host started in session %lu", session);
+}
+
+// Every few seconds: the system host runs while the user's PairDesk does not.
+void HostMonitor() {
+  while (!stopping) {
+    Sleep(3000);
+    std::lock_guard<std::mutex> lock(hostMutex);
+    bool configured = !HostExe().empty() && GetFileAttributesW((SystemHostDir() + L"\\config.json").c_str()) != INVALID_FILE_ATTRIBUTES;
+    ULONGLONG now = GetTickCount64();
+    // Right after Windows started, the user's PairDesk gets some time first.
+    bool userAway = now - userSeenAt > 25000 && now - serviceStartedAt > 30000;
+    DWORD console = WTSGetActiveConsoleSessionId();
+    if (!configured) {
+      StopHost("not configured");
+    } else if (HostRunning()) {
+      if (!hostBusy && console != 0xFFFFFFFF && console != hostSession) StopHost("console session changed");
+    } else if (userAway && console != 0xFFFFFFFF) {
+      StartHost(console);
+    }
+  }
+}
+
+bool UnderProgramFiles(const std::wstring &path) {
+  wchar_t pf[MAX_PATH];
+  if (!GetEnvironmentVariableW(L"ProgramW6432", pf, MAX_PATH) && !GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH)) return false;
+  std::wstring prefix = FullPath(pf) + L"\\";
+  return path.size() > prefix.size() && _wcsnicmp(path.c_str(), prefix.c_str(), prefix.size()) == 0;
+}
+
+std::string SaveHostConfig(const std::string &json, const std::wstring &client) {
+  // The service runs this PairDesk.exe as SYSTEM: only from Program Files,
+  // which only administrators can change.
+  if (!UnderProgramFiles(client)) return "err install PairDesk for all users (Program Files) first";
+  if (json.size() < 2 || json.size() > 16384 || json[0] != '{') return "err bad configuration";
+  std::wstring dir = SystemHostDir();
+  SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, FALSE};
+  // SYSTEM and administrators only: it holds the password (derived).
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr)) {
+    return "err security";
+  }
+  std::wstring parent = DirOf(dir);
+  CreateDirectoryW(parent.c_str(), nullptr);
+  if (!CreateDirectoryW(dir.c_str(), &sa)) SetFileSecurityW(dir.c_str(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sa.lpSecurityDescriptor);
+  HANDLE f = CreateFileW((dir + L"\\config.json").c_str(), GENERIC_WRITE, 0, &sa, CREATE_ALWAYS, 0, nullptr);
+  LocalFree(sa.lpSecurityDescriptor);
+  if (f == INVALID_HANDLE_VALUE) return "err cannot write the configuration";
+  bool ok = WriteAll(f, json.data(), static_cast<DWORD>(json.size()));
+  CloseHandle(f);
+  HKEY key;
+  if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, kRegKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
+    RegSetValueExW(key, L"SystemHostExe", 0, REG_SZ, reinterpret_cast<const BYTE *>(client.c_str()), static_cast<DWORD>((client.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+  }
+  return ok ? "ok" : "err cannot write the configuration";
+}
+
+void RemoveHostConfig() {
+  std::wstring dir = SystemHostDir();
+  DeleteFileW((dir + L"\\config.json").c_str());
+  HKEY key;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kRegKey, 0, KEY_WRITE, &key) == ERROR_SUCCESS) {
+    RegDeleteValueW(key, L"SystemHostExe");
+    RegCloseKey(key);
+  }
+}
+
 void ServiceClient(HANDLE pipe) {
   ULONG pid = 0;
   DWORD session = 0;
@@ -440,20 +604,25 @@ void ServiceClient(HANDLE pipe) {
       CloseHandle(process);
     }
   }
-  char line[128];
-  DWORD got = 0;
   std::string command;
-  if (ReadFile(pipe, line, sizeof(line) - 1, &got, nullptr) && got) {
-    command.assign(line, got);
-    while (!command.empty() && (command.back() == '\n' || command.back() == '\r')) command.pop_back();
+  char chunk[4096];
+  for (;;) {
+    DWORD got = 0;
+    if (!ReadFile(pipe, chunk, sizeof(chunk), &got, nullptr) || !got) break;
+    command.append(chunk, got);
+    if (command.find('\n') != std::string::npos || command.size() > 32768) break;
   }
+  if (command.find('\n') != std::string::npos) command.resize(command.find('\n'));
+  while (!command.empty() && command.back() == '\r') command.pop_back();
+  std::string verb = command.substr(0, command.find(' '));
+  std::string arg = command.size() > verb.size() ? command.substr(verb.size() + 1) : "";
   std::string answer;
-  if (command == "ping") {
+  if (verb == "ping") {
     answer = "ok " PDS_VERSION;
   } else if (image.empty() || !ClientAllowed(image)) {
-    Log("[service] refused %s from %s", command.c_str(), Narrow(image).c_str());
+    Log("[service] refused %s from %s", verb.c_str(), Narrow(image).c_str());
     answer = "err not allowed";
-  } else if (command == "agent") {
+  } else if (verb == "agent") {
     std::lock_guard<std::mutex> lock(agentsMutex);
     Agent &agent = agents[session];
     std::string error;
@@ -466,7 +635,7 @@ void ServiceClient(HANDLE pipe) {
       Log("[service] agent for session %lu: %s", session, answer.c_str());
     }
     if (answer == "ok") answer += " \\\\.\\pipe\\PairDeskAgent-" + std::to_string(session) + " " + agent.key;
-  } else if (command == "sas") {
+  } else if (verb == "sas") {
     // Ctrl+Alt+Del, which no injected key press can produce.
     typedef VOID(WINAPI * SendSasFn)(BOOL);
     HMODULE sas = LoadLibraryW(L"sas.dll");
@@ -474,6 +643,31 @@ void ServiceClient(HANDLE pipe) {
     if (fn) fn(FALSE);
     answer = fn ? "ok" : "err no SendSAS";
     Log("[service] Ctrl+Alt+Del: %s", answer.c_str());
+  } else if (verb == "system-host-config") {
+    std::lock_guard<std::mutex> lock(hostMutex);
+    answer = SaveHostConfig(arg, image);
+    Log("[service] access before logon enabled: %s", answer.c_str());
+  } else if (verb == "system-host-off") {
+    std::lock_guard<std::mutex> lock(hostMutex);
+    RemoveHostConfig();
+    StopHost("turned off");
+    answer = "ok";
+    Log("[service] access before logon turned off");
+  } else if (verb == "user-online") {
+    std::lock_guard<std::mutex> lock(hostMutex);
+    userSeenAt = GetTickCount64();
+    if (HostRunning() && hostBusy) {
+      answer = "ok wait";
+    } else {
+      StopHost("the user's PairDesk is running");
+      answer = "ok go";
+    }
+  } else if (verb == "user-offline") {
+    userSeenAt = 0;
+    answer = "ok";
+  } else if (verb == "host-busy") {
+    hostBusy = arg == "1";
+    answer = "ok";
   } else {
     answer = "err unknown command";
   }
@@ -522,9 +716,16 @@ void WINAPI ServiceMain(DWORD, wchar_t **) {
   SetInformationJobObject(agentJob, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
   SetState(SERVICE_RUNNING);
   Log("[service] running (version " PDS_VERSION ")");
+  serviceStartedAt = GetTickCount64();
   std::thread loop(ServiceLoop);
+  std::thread monitor(HostMonitor);
   WaitForSingleObject(stopEvent, INFINITE);
   stopping = true;
+  monitor.join();
+  {
+    std::lock_guard<std::mutex> lock(hostMutex);
+    StopHost("service stopped");
+  }
   // Unblocks ConnectNamedPipe.
   HANDLE wake = CreateFileW(kServicePipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
   if (wake != INVALID_HANDLE_VALUE) CloseHandle(wake);
@@ -635,6 +836,7 @@ int Uninstall() {
     RegCloseKey(key);
   }
   RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\PairDesk\\Service");
+  RemoveHostConfig();
   // The copy in Program Files goes once the process is gone.
   wchar_t pf[MAX_PATH];
   if (GetEnvironmentVariableW(L"ProgramW6432", pf, MAX_PATH) || GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH)) {

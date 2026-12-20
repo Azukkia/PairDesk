@@ -24,6 +24,12 @@ const NOTICES = {
   'text-too-long': 'clipboard.textTooLong',
 };
 
+/** Same copied files (names, sizes, folders) in two announcements. */
+function sameFiles(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || !a.length || a.length !== b.length) return false;
+  return a.every((f, i) => f?.name === b[i]?.name && f?.size === b[i]?.size && Boolean(f?.dir) === Boolean(b[i]?.dir));
+}
+
 export class ClipboardBridge {
   /**
    * @param {object} o
@@ -100,8 +106,10 @@ export class ClipboardBridge {
       case 'clipboard':
         if (!this.enabled()) return true;
         // The partner copied something newer: our copied files must no
-        // longer replace it on Ctrl+V or focus.
-        this.outbox = null;
+        // longer replace it on Ctrl+V or focus. Unless it announces the very
+        // files we announced (the same files copied on both sides, or both
+        // computers sharing one clipboard): ours stay ready to paste.
+        if (!sameFiles(msg.files, this.outbox?.files)) this.outbox = null;
         if (typeof msg.cid === 'string' && Array.isArray(msg.files) && msg.files.length) {
           if (!this.filesAllowed()) return true;
           this.inbox = { cid: msg.cid, files: msg.files, total: Number(msg.total) || 0, fetched: false };
