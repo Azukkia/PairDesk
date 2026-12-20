@@ -166,7 +166,9 @@ function applySystemHostConfig(settings) {
     launchAtStartup: false, autoCheckUpdates: false, closeToTray: true, systemHost: false,
   };
   for (const [key, value] of Object.entries(fixed)) settings.set(key, value);
-  log.info(`[system-host] started for ${config.deviceId}`);
+  let account = '?';
+  try { account = os.userInfo().username; } catch {}
+  log.info(`[system-host] started for ${config.deviceId} as ${account}`);
 }
 
 // ───────────── application ─────────────
